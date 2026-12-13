@@ -1,0 +1,48 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>ChessLens engine</title>
+<script>
+// Thin UCI bridge around Stockfish. Native side calls analyze(id, fen, ms) and receives
+// Android.onReady() / Android.onResult(json) with up to three principal variations.
+var sf = new Worker('stockfish-19-lite-single.js');
+var busy = false, pending = null, cur = null, lastPost = 0;
+
+function post(done) {
+  var lines = [];
+  for (var k = 1; k <= 3; k++) if (cur.lines[k]) lines.push(cur.lines[k]);
+  Android.onResult(JSON.stringify({ id: cur.id, fen: cur.fen, done: done, lines: lines }));
+}
+
+function start(job) {
+  cur = { id: job.id, fen: job.fen, lines: {} };
+  busy = true;
+  sf.postMessage('position fen ' + job.fen);
+  sf.postMessage('go movetime ' + job.ms);
+}
+
+function analyze(id, fen, ms) {
+  var job = { id: id, fen: fen, ms: ms };
+  if (busy) { pending = job; sf.postMessage('stop'); } else start(job);
+}
+
+sf.onmessage = function (e) {
+  var l = typeof e.data === 'string' ? e.data : '';
+  if (l === 'readyok') { Android.onReady(); return; }
+  if (l.indexOf('bestmove') === 0) {
+    busy = false;
+    if (pending) { var j = pending; pending = null; start(j); } else post(true);
+    return;
+  }
+  if (l.indexOf('info') !== 0 || pending) return;
+  var m = l.match(/ depth (\d+) .*multipv (\d+) score (cp|mate) (-?\d+).* pv (.+)$/);
+  if (!m || / (upper|lower)bound /.test(l)) return;
+  cur.lines[+m[2]] = { depth: +m[1], type: m[3], value: +m[4], pv: m[5].trim().split(' ').slice(0, 6) };
+  var now = Date.now();
+  if (now - lastPost > 300) { lastPost = now; post(false); }
+};
+sf.onerror = function (e) { Android.onError(String(e.message || e)); };
+sf.postMessage('uci');
+sf.postMessage('setoption name MultiPV value 3');
+sf.postMessage('setoption name Hash value 32');
+sf.postMessage('isready');
+</script>
