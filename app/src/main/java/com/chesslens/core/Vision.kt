@@ -5,6 +5,7 @@ import java.io.DataOutputStream
 import java.io.InputStream
 import java.io.OutputStream
 import kotlin.math.abs
+import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.min
 
@@ -43,6 +44,23 @@ object BoardDetector {
         return f.px[yi * f.w + xi]
     }
 
+    /** Mean colour of the (2r+1)² pixels around (x, y): evens out textured squares (wood grain, cracks). */
+    private fun sampleBox(f: Frame, x: Float, y: Float, r: Int): Int {
+        if (r <= 0) return sample(f, x, y)
+        val cx = min(max(x.toInt(), r), f.w - 1 - r)
+        val cy = min(max(y.toInt(), r), f.h - 1 - r)
+        var rs = 0; var gs = 0; var bs = 0
+        for (yy in cy - r..cy + r) {
+            val row = yy * f.w
+            for (xx in cx - r..cx + r) {
+                val p = f.px[row + xx]
+                rs += p shr 16 and 255; gs += p shr 8 and 255; bs += p and 255
+            }
+        }
+        val n = (2 * r + 1) * (2 * r + 1)
+        return (rs / n shl 16) or (gs / n shl 8) or (bs / n)
+    }
+
     private fun downscale(f: Frame, k: Int): Frame {
         if (k <= 1) return f
         val w = f.w / k
@@ -78,7 +96,7 @@ object BoardDetector {
      * down to a fraction of a square. Squares touching [ig] (left, top, right, bottom — e.g. our own
      * floating panel) cannot be seen and are assumed to match as often as the visible ones.
      */
-    private fun score(f: Frame, x0: Float, y0: Float, c: Float, inset: Float, ig: IntArray?): Int {
+    private fun score(f: Frame, x0: Float, y0: Float, c: Float, inset: Float, ig: IntArray?, blur: Int = 0): Int {
         val cols = bufA.get(); val l = bufL.get(); val d = bufD.get(); val hidden = bufN.get()
         var nl = 0; var nd = 0
         for (j in 0 until 8) for (i in 0 until 8) {
@@ -88,7 +106,7 @@ object BoardDetector {
             if (h) continue
             val light = (i + j) % 2 == 0
             for (q in 0 until 4) {
-                val col = sample(f, left + (if (q and 1 == 0) inset else 1 - inset) * c, top + (if (q < 2) inset else 1 - inset) * c)
+                val col = sampleBox(f, left + (if (q and 1 == 0) inset else 1 - inset) * c, top + (if (q < 2) inset else 1 - inset) * c, blur)
                 cols[(j * 8 + i) * 4 + q] = col
             }
             // one probe per square is enough to estimate the two board colours
@@ -112,7 +130,15 @@ object BoardDetector {
     }
 
     /** Number of squares (0..64) that look like the expected checkerboard at [b]. */
-    fun check(f: Frame, b: BoardRect, ignore: IntArray? = null): Int = (score(f, b.x, b.y, b.cell, 0.1f, ignore) + 9999) / 10000
+    /**
+     * Number of squares (0..64) that look like the expected checkerboard at [b]. Each probe averages a small
+     * patch, so textured themes (cracked stone, wood grain) do not read as mismatching squares. Corners are
+     * probed at two depths and the better count wins: a square's frame (bevel) may hide one of them.
+     */
+    fun check(f: Frame, b: BoardRect, ignore: IntArray? = null): Int {
+        val blur = max(1, (b.cell / 50).toInt())
+        return (max(score(f, b.x, b.y, b.cell, 0.1f, ignore, blur), score(f, b.x, b.y, b.cell, 0.17f, ignore, blur)) + 9999) / 10000
+    }
 
     fun detect(f: Frame, ignore: IntArray? = null): BoardRect? {
         val k = max(1, min(f.w, f.h) / 250)
@@ -294,35 +320,81 @@ object Vision {
     const val PIECES = "PNBRQKpnbrqk"
     private const val MASK_TOL = 45
 
-    fun extractAll(f: Frame, b: BoardRect): Array<CellFeat> = Array(64) { extract(f, b, it % 8, it / 8) }
+    /**
+     * Features of all 64 squares. Some themes draw every square with a lighter or darker frame (a bevel), so
+     * the colour next to the square's edge differs from the colour of its middle. The difference is measured
+     * once per square colour over the whole board, and both colours then count as background.
+     */
+    fun extractAll(f: Frame, b: BoardRect): Array<CellFeat> {
+        val px = Array(64) { cellPixels(f, b, it % 8, it / 8) }
+        val outer = IntArray(64) { stripColor(px[it], 1) }
+        val inner = IntArray(64) { stripColor(px[it], 5) }
+        val delta = Array(2) { par ->
+            val sq = (0 until 64).filter { (it % 8 + it / 8) % 2 == par }
+            val o = medianColor(sq.map { outer[it] }.toIntArray()); val i = medianColor(sq.map { inner[it] }.toIntArray())
+            if (cdist(o, i) < 15) null else intArrayOf((i shr 16 and 255) - (o shr 16 and 255), (i shr 8 and 255) - (o shr 8 and 255), (i and 255) - (o and 255))
+        }
+        return Array(64) { sq ->
+            val bg = outer[sq]
+            val d = delta[(sq % 8 + sq / 8) % 2]
+            val bg2 = if (d == null) bg else
+                ((bg shr 16 and 255) + d[0]).coerceIn(0, 255) shl 16 or (((bg shr 8 and 255) + d[1]).coerceIn(0, 255) shl 8) or ((bg and 255) + d[2]).coerceIn(0, 255)
+            features(px[sq], bg, bg2)
+        }
+    }
 
     fun extract(f: Frame, b: BoardRect, col: Int, row: Int): CellFeat {
+        val px = cellPixels(f, b, col, row)
+        val bg = stripColor(px, 1)
+        return features(px, bg, bg)
+    }
+
+    /** Median colour of two-pixel strips running along the top, left and right edges, [depth] pixels in. */
+    private fun stripColor(px: IntArray, depth: Int): Int {
+        val strip = IntArray(96)
+        var n = 0
+        for (t in 8 until 24) {
+            strip[n++] = px[depth * N + t]; strip[n++] = px[(depth + 1) * N + t]
+            strip[n++] = px[t * N + depth]; strip[n++] = px[t * N + depth + 1]
+            strip[n++] = px[t * N + N - 1 - depth]; strip[n++] = px[t * N + N - 2 - depth]
+        }
+        return medianColor(strip, n)
+    }
+
+    /** The square resampled to N x N pixels. */
+    private fun cellPixels(f: Frame, b: BoardRect, col: Int, row: Int): IntArray {
         val inset = 0.03f
         val x0 = b.x + (col + inset) * b.cell
         val y0 = b.y + (row + inset) * b.cell
         val step = b.cell * (1 - 2 * inset) / N
+        // average about one sample per screen pixel of each output pixel: point samples make thin piece
+        // outlines appear and vanish as the board position shifts by a fraction of a pixel
+        val sub = max(2, ceil(step).toInt())
+        val n = sub * sub
+        val xs = IntArray(N * sub) { (x0 + (it + 0.5f) * step / sub).toInt().coerceIn(0, f.w - 1) }
+        val ys = IntArray(N * sub) { (y0 + (it + 0.5f) * step / sub).toInt().coerceIn(0, f.h - 1) }
         val px = IntArray(N * N)
         for (y in 0 until N) for (x in 0 until N) {
             var r = 0; var g = 0; var bl = 0
-            for (s in 0 until 4) {
-                val sx = (x0 + (x + 0.25f + 0.5f * (s and 1)) * step).toInt().coerceIn(0, f.w - 1)
-                val sy = (y0 + (y + 0.25f + 0.5f * (s shr 1)) * step).toInt().coerceIn(0, f.h - 1)
-                val p = f.px[sy * f.w + sx]
-                r += p shr 16 and 255; g += p shr 8 and 255; bl += p and 255
+            for (sy in y * sub until (y + 1) * sub) {
+                val rowOff = ys[sy] * f.w
+                for (sx in x * sub until (x + 1) * sub) {
+                    val p = f.px[rowOff + xs[sx]]
+                    r += p shr 16 and 255; g += p shr 8 and 255; bl += p and 255
+                }
             }
-            px[y * N + x] = (r / 4 shl 16) or (g / 4 shl 8) or (bl / 4)
+            px[y * N + x] = (r / n shl 16) or (g / n shl 8) or (bl / n)
         }
-        // background colour from strips along the top / left / right edges, away from the corners
-        val strip = IntArray(96)
-        var n = 0
-        for (t in 8 until 24) {
-            strip[n++] = px[1 * N + t]; strip[n++] = px[2 * N + t]
-            strip[n++] = px[t * N + 1]; strip[n++] = px[t * N + 2]
-            strip[n++] = px[t * N + N - 2]; strip[n++] = px[t * N + N - 3]
-        }
-        val bg = medianColor(strip, n)
+        return px
+    }
+
+    /** Piece silhouette and brightness of a square whose background is [bg] (and also [bg2], see [extractAll]). */
+    private fun features(px: IntArray, bg: Int, bg2: Int): CellFeat {
         val mask = BooleanArray(N * N)
-        for (y in 1 until N - 1) for (x in 1 until N - 1) mask[y * N + x] = cdist(px[y * N + x], bg) > MASK_TOL
+        for (y in 1 until N - 1) for (x in 1 until N - 1) {
+            val p = px[y * N + x]
+            mask[y * N + x] = cdist(p, bg) > MASK_TOL && cdist(p, bg2) > MASK_TOL
+        }
         // fill holes: everything not reachable from the border through background is piece
         val reach = BooleanArray(N * N)
         val stack = IntArray(N * N)
