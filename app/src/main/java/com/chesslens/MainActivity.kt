@@ -16,6 +16,7 @@ import android.view.Gravity
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.LinearLayout
 import android.widget.RadioButton
 import android.widget.RadioGroup
@@ -41,14 +42,15 @@ class MainActivity : Activity() {
             col.addView(this, MATCH_PARENT, WRAP_CONTENT)
         }
         text("♞ ChessLens", 30f, true)
-        text("Анализатор шахмат: считывает позицию с экрана и показывает 3 лучших хода (движок Stockfish).", 16f)
+        text("Анализатор шахмат: считывает позицию с экрана, показывает 3 лучших хода (движок Stockfish) и оценивает каждый сделанный ход.", 16f)
         text(
             "Как пользоваться:\n" +
                 "1. Нажмите «Запустить» и разрешите показ поверх других окон и запись всего экрана.\n" +
                 "2. Откройте шахматное приложение или сайт. Держите панель подсказок вне доски.\n" +
                 "3. Выберите ниже, каким цветом играете: подсказки появляются только на ваш ход, а доска считается повёрнутой вашим цветом вниз. В начале новой партии цвет определяется сам.\n" +
                 "4. Для нового набора фигур один раз покажите начальную позицию — приложение запомнит, как выглядят фигуры.\n" +
-                "5. Стрелки на доске: зелёная — лучший ход, синяя — второй, оранжевая — третий.\n\n" +
+                "5. Стрелки на доске: зелёная — лучший ход, синяя — второй, оранжевая — третий.\n" +
+                "6. После каждого хода (вашего и соперника) на доске появляется значок оценки: !! бриллиант, ! отличный, ★ лучший, ✓ превосходно/хорошо, ?! неточность, ? ошибка, ✗ упущенная возможность, ?? зевок. Последние оценки видны и на панели.\n\n" +
                 "Кнопки панели: ♔/♚ ваш цвет · ◐ сменить очередь хода, если она определилась неверно · ➤ стрелки вкл/выкл · 📷 сохранить снимок того, что видит приложение · ✕ выход.",
             14f,
         )
@@ -60,6 +62,12 @@ class MainActivity : Activity() {
         group.setOnCheckedChangeListener { _, id -> prefs.edit().putInt("myColor", id - 100).apply() }
         colorGroup = group
         col.addView(group, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = pad / 2 })
+        val rate = CheckBox(this).apply {
+            text = "Оценивать ходы (бриллиант, зевок…)"; textSize = 15f
+            isChecked = prefs.getBoolean("rateMoves", true)
+            setOnCheckedChangeListener { _, on -> prefs.edit().putBoolean("rateMoves", on).apply() }
+        }
+        col.addView(rate, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = pad / 2 })
         timeLabel = text("", 15f, true)
         val seek = SeekBar(this).apply {
             max = 9
@@ -80,7 +88,7 @@ class MainActivity : Activity() {
                 "Подсказки движка в партиях против живых соперников запрещены правилами шахматных площадок и ведут к блокировке аккаунта.",
             13f,
         ).alpha = 0.7f
-        text("Версия 1.3 · движок Stockfish 19 (stockfish.js, GPLv3).", 12f).apply { alpha = 0.6f; gravity = Gravity.CENTER }
+        text("Версия 1.4 · движок Stockfish 19 (stockfish.js, GPLv3).", 12f).apply { alpha = 0.6f; gravity = Gravity.CENTER }
         setContentView(ScrollView(this).apply { addView(col) })
         updateTime()
     }

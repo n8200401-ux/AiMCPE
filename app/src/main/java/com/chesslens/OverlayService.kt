@@ -32,6 +32,7 @@ import android.os.SystemClock
 import android.provider.MediaStore
 import android.text.SpannableStringBuilder
 import android.text.Spanned
+import android.text.style.BackgroundColorSpan
 import android.text.style.ForegroundColorSpan
 import android.text.style.StyleSpan
 import android.util.Log
@@ -41,6 +42,7 @@ import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.WindowManager
+import android.view.animation.OvershootInterpolator
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
@@ -48,8 +50,12 @@ import com.chesslens.core.BoardDetector
 import com.chesslens.core.BoardRect
 import com.chesslens.core.Chess
 import com.chesslens.core.Frame
+import com.chesslens.core.MoveClass
+import com.chesslens.core.MoveRating
 import com.chesslens.core.Position
 import com.chesslens.core.PositionTracker
+import com.chesslens.core.Rating
+import com.chesslens.core.Score
 import com.chesslens.core.TemplateSet
 import com.chesslens.core.Vision
 import java.io.File
@@ -58,7 +64,8 @@ import kotlin.math.abs
 
 /**
  * Captures the screen, finds the chess board, recognises the position and shows Stockfish's three best
- * moves as arrows on the board plus a small draggable panel.
+ * moves as arrows on the board plus a small draggable panel. Every position is analysed, so each move
+ * (of either side) gets a rating — a badge on the board and a line in the panel.
  *
  * Threads: UI work on the main thread; capture + recognition on [work]. Fields marked "work" are only
  * touched from the work thread.
@@ -89,6 +96,7 @@ class OverlayService : Service() {
     private var engine: Engine? = null
     private lateinit var header: TextView
     private lateinit var status: TextView
+    private lateinit var ratingView: TextView
     private val lineViews = ArrayList<TextView>()
     private var panelLp: WindowManager.LayoutParams? = null
     private var dragging = false
@@ -107,8 +115,11 @@ class OverlayService : Service() {
     private var board: BoardRect? = null
     private var lastDetectAt = 0L
     private var arrowsEnabled = true
-    private var arrowsShown = false
+    private var overlayShown = false
     private var shownAt = 0L
+    /** How long after showing the overlay the picture under it may still change (badge animation). */
+    private var settleMs = 600L
+    private var shownKey = ""
     private var hiddenAt = 0L
     private var cover = BooleanArray(64)
     private var sigRef: IntArray? = null
@@ -120,6 +131,22 @@ class OverlayService : Service() {
     private var curResult: EngineResult? = null
     private var reqId = 0
     private val tracker = PositionTracker()
+
+    /** A move seen on the board that still waits for the analyses needed to rate it. */
+    private class Pending(val board: CharArray, val fromFen: String, val move: String, val toFen: String, val white: Boolean, val san: String)
+    private class Rated(val p: Pending, val r: Rating, val bestSan: String, val seq: Int) { var animated = false }
+
+    /** work: engine analyses by FEN (the deepest one seen), so that earlier positions can be used to rate moves. */
+    private val results = object : LinkedHashMap<String, EngineResult>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, EngineResult>) = size > 40
+    }
+    private var prevPos: Position? = null
+    private var pending: Pending? = null
+    /** Last rated move of white [0] and black [1]. */
+    private val rated = arrayOfNulls<Rated>(2)
+    private var rateSeq = 0
+    /** work: the position the engine is working on. */
+    private var analyzingFen: String? = null
     private val learned = ArrayList<TemplateSet>()
     private val defaults = ArrayList<TemplateSet>()
 
@@ -263,7 +290,7 @@ class OverlayService : Service() {
             )
             return
         }
-        if (b != null && !arrowsShown && BoardDetector.check(f, b, pr) < 44) { b = null; board = null }
+        if (b != null && !overlayShown && BoardDetector.check(f, b, pr) < 44) { b = null; board = null }
         if (b == null) {
             hideArrows()
             if (now - lastDetectAt < 2000) return
@@ -281,14 +308,14 @@ class OverlayService : Service() {
             }
         }
         val sig = Vision.signature(f, b)
-        if (arrowsShown) {
+        if (overlayShown) {
             // Squares free of arrows are compared with the clean board; squares under arrows with a
             // reference taken once the arrows are on screen. Any difference means the board changed.
             val clean = analyzedSig
             val ref = sigRef
             val changed = when {
                 clean == null || Vision.differs(sig, clean, cover, invert = true) -> true
-                now - shownAt < 600 -> { sigRef = sig; false }
+                now - shownAt < settleMs -> { sigRef = sig; false }
                 else -> ref != null && Vision.differs(sig, ref, cover, invert = false)
             }
             if (changed) { hideArrows(); lastSig = null }
@@ -298,7 +325,7 @@ class OverlayService : Service() {
         if (last == null || Vision.differs(sig, last)) { lastSig = sig; lastSigAt = now; return }
         if (now - lastSigAt < 350) return
         val done = analyzedSig
-        if (done != null && !Vision.differs(sig, done)) { maybeShowArrows(); return }
+        if (done != null && !Vision.differs(sig, done)) { refreshOverlay(); return }
         analyzedSig = sig
         recognize(f, b)
     }
@@ -311,7 +338,7 @@ class OverlayService : Service() {
         if (!(pr[0] < b.x + size && pr[2] > b.x && pr[1] < b.y + size && pr[3] > b.y)) return false
         val m = dp(8f)
         val pw = pr[2] - pr[0]
-        val ph = pr[3] - pr[1] + dp(70f)   // the panel grows when the three lines appear
+        val ph = pr[3] - pr[1] + dp(110f)   // the panel grows when the three lines and the ratings appear
         var x = pr[0]; var y = pr[1]
         when {
             b.y + size + m + ph <= f.h - dp(48f) -> y = (b.y + size).toInt() + m
@@ -370,43 +397,130 @@ class OverlayService : Service() {
             return
         }
         val fen = pos.fen
-        if (myColor != 2 && pos.whiteToMove != (myColor == 0)) {
-            // not the user's turn: no hints for the opponent's move
-            curPos = pos; curFen = fen; curResult = null
-            showStatus("Ход соперника — жду вашего хода.\nЕсли сейчас ваш ход, нажмите ◐", clearLines = true)
+        val same = fen == curFen
+        curPos = pos; curFen = fen
+        if (!same) curResult = null
+        noteMove(pos)
+        val known = results[fen]
+        if (known != null && known.done) {
+            // analysed before (the same position again, or one seen earlier in the game)
+            if (curResult == null) { curResult = known; showResult(pos, known) }
+            refreshOverlay()
             return
         }
-        if (fen == curFen && curResult != null) { maybeShowArrows(); return }
-        curPos = pos; curFen = fen; curResult = null
+        if (same && analyzingFen == fen) { refreshOverlay(); return }   // still being analysed
+        curResult = null
         val id = ++reqId
         val ms = prefs.getInt("thinkMs", 1500)
-        showStatus("Анализирую…", clearLines = false)
+        analyzingFen = fen
+        // the opponent's positions are analysed too (to rate their moves), but get no hints
+        if (hintsFor(pos)) showStatus("Анализирую…", clearLines = false)
+        else showStatus("Ход соперника — жду вашего хода.\nЕсли сейчас ваш ход, нажмите ◐", clearLines = true)
         main.post { engine?.analyze(id, fen, ms) }
+        refreshOverlay()
+    }
+
+    /** work: true when hints are shown for the side to move in [pos]. */
+    private fun hintsFor(pos: Position) = myColor == 2 || pos.whiteToMove == (myColor == 0)
+
+    /** work: notices the move that led from the previous position to [pos] and tries to rate it. */
+    private fun noteMove(pos: Position) {
+        val prev = prevPos
+        prevPos = pos
+        if (prev != null && prev.board.contentEquals(pos.board)) return
+        pending?.let { rate(it, final = true) }
+        pending = null
+        if (String(pos.board) == Chess.START) {
+            // a new game: forget the ratings of the old one
+            rated.fill(null)
+            showRatings(pop = false)
+            return
+        }
+        if (prev == null) return
+        val mv = MoveRating.findMove(prev.board, pos.board) ?: return
+        val white = Chess.isWhite(prev.board[Chess.sq(mv)])
+        if (white == pos.whiteToMove) return   // contradicts the recognised side to move
+        val fromFen = if (prev.whiteToMove == white) prev.fen else Chess.fen(prev.board, white)
+        val p = Pending(prev.board, fromFen, mv, pos.fen, white, Chess.san(prev.board, mv))
+        pending = p
+        rate(p, final = false)
+    }
+
+    /**
+     * work: rates the pending move once enough is known. A move that is one of the engine's lines in the
+     * position before it is rated at once; any other move needs the analysis of the position after it.
+     * [final] = a newer move arrived, so use whatever analysis there is.
+     */
+    private fun rate(p: Pending, final: Boolean) {
+        val before = results[p.fromFen]?.takeIf { it.lines.isNotEmpty() && it.lines[0].depth >= 8 } ?: return
+        val lines = before.lines.mapNotNull { l -> l.pv.firstOrNull()?.let { MoveRating.Line(it, Score(l.mate, l.value)) } }
+        var after: Score? = null
+        if (lines.none { it.move == p.move }) {
+            val a = results[p.toFen] ?: return
+            after = when {
+                a.lines.isEmpty() -> if (!a.done) return
+                    else if (Chess.inCheck(Chess.apply(p.board, p.move), !p.white)) Score(true, -1) else Score(false, 0)
+                a.done || a.lines[0].depth >= 12 || (final && a.lines[0].depth >= 6) -> Score(a.lines[0].mate, a.lines[0].value)
+                else -> return
+            }
+        }
+        val r = MoveRating.classify(p.board, p.move, lines, after) ?: return
+        if (pending === p) pending = null
+        rated[if (p.white) 0 else 1] = Rated(p, r, Chess.san(p.board, r.best), ++rateSeq)
+        showRatings(pop = true)
+        if (p.toFen == curFen) refreshOverlay()
+    }
+
+    /** work: the rated move that led to the position on screen, if ratings are on. */
+    private fun shownRating(): Rated? {
+        if (!prefs.getBoolean("rateMoves", true)) return null
+        val last = rated.filterNotNull().maxByOrNull { it.seq } ?: return null
+        return if (last.p.toFen == curFen) last else null
     }
 
     private fun onEngineResult(res: EngineResult) {
-        val pos = curPos ?: return
-        if (res.fen != curFen || res.lines.isEmpty()) {
-            if (res.fen == curFen && res.done) showStatus("Нет ходов: мат или пат", clearLines = true)
-            return
+        if (res.lines.isNotEmpty() || res.done) {
+            val old = results[res.fen]
+            fun depth(r: EngineResult) = r.lines.firstOrNull()?.depth ?: 0
+            if (old == null || (res.done && !old.done) || (res.done == old.done && depth(res) >= depth(old))) results[res.fen] = res
         }
-        showLines(pos, res)
-        if (res.done) { curResult = res; maybeShowArrows() }
+        if (res.done && res.fen == analyzingFen) analyzingFen = null
+        pending?.let { if (res.fen == it.toFen || res.fen == it.fromFen) rate(it, final = false) }
+        val pos = curPos ?: return
+        if (res.fen != curFen) return
+        if (res.lines.isEmpty() && !res.done) return
+        showResult(pos, res)
+        if (res.done) { curResult = res; refreshOverlay() }
     }
 
-    private fun maybeShowArrows() {
-        val res = curResult ?: return
+    private fun showResult(pos: Position, res: EngineResult) {
+        if (res.lines.isEmpty()) {
+            showStatus(if (Chess.inCheck(pos.board, pos.whiteToMove)) "Мат — партия окончена" else "Пат — ничья", clearLines = true)
+        } else showLines(pos, res)
+    }
+
+    /**
+     * work: puts on the board what belongs to the current position — the hint arrows (on the user's turn,
+     * once the analysis is done) and the rating badge of the move that led here — or updates what is shown.
+     */
+    private fun refreshOverlay() {
         val pos = curPos ?: return
         val b = board ?: return
-        if (!arrowsEnabled || arrowsShown) return
+        if (!overlayShown) {
+            // only over the board that was recognised, not one that is changing right now
+            val seen = lastSig; val clean = analyzedSig
+            if (seen == null || clean == null || Vision.differs(seen, clean)) return
+        }
+        fun col(s: Int) = if (pos.flipped) 7 - s % 8 else s % 8
+        fun row(s: Int) = if (pos.flipped) s / 8 else 7 - s / 8
         val arrows = ArrayList<ArrowView.Arrow>()
         val c = BooleanArray(64)
-        for ((i, line) in res.lines.withIndex().take(3)) {
+        val res = curResult
+        val lines = if (arrowsEnabled && res != null && hintsFor(pos)) res.lines else emptyList()
+        for ((i, line) in lines.withIndex().take(3)) {
             val m = line.pv.firstOrNull() ?: continue
             if (m.length < 4) continue
             val from = Chess.sq(m); val to = Chess.sq(m, 2)
-            fun col(s: Int) = if (pos.flipped) 7 - s % 8 else s % 8
-            fun row(s: Int) = if (pos.flipped) s / 8 else 7 - s / 8
             val a = ArrowView.Arrow(col(from), row(from), col(to), row(to), COLORS[i])
             arrows.add(a)
             for (t in 0..24) {
@@ -418,17 +532,34 @@ class OverlayService : Service() {
                 }
             }
         }
+        val rm = shownRating()
+        var badge: ArrowView.Badge? = null
+        if (rm != null) {
+            val from = Chess.sq(rm.p.move); val to = Chess.sq(rm.p.move, 2)
+            badge = ArrowView.Badge(col(from), row(from), col(to), row(to), rm.r.cls, animate = !rm.animated)
+            c[row(from) * 8 + col(from)] = true
+            c[row(to) * 8 + col(to)] = true
+        }
+        if (arrows.isEmpty() && badge == null) { hideArrows(); return }
+        val key = arrows.joinToString { "${it.fromCol}${it.fromRow}${it.toCol}${it.toRow}" } + "|" + (rm?.seq ?: 0)
+        if (overlayShown && key == shownKey) return
+        // the previous drawing can stay in the captured picture for a moment: keep its squares covered too
+        if (overlayShown) for (i in 0 until 64) c[i] = c[i] || cover[i]
+        rm?.animated = true
         cover = c
         sigRef = null
-        arrowsShown = true
+        overlayShown = true
+        shownKey = key
         shownAt = SystemClock.uptimeMillis()
-        main.post { arrowView?.show(b, arrows) }
+        settleMs = if (badge?.animate == true) ArrowView.ANIM_MS + 700 else 600L
+        main.post { arrowView?.show(b, arrows, badge) }
     }
 
     private fun hideArrows() {
-        if (!arrowsShown) return
-        arrowsShown = false
+        if (!overlayShown) return
+        overlayShown = false
         hiddenAt = SystemClock.uptimeMillis()
+        shownKey = ""
         main.post { arrowView?.show(null, emptyList()) }
     }
 
@@ -438,6 +569,7 @@ class OverlayService : Service() {
         tracker.setFixedFlip(if (c == 2) null else c == 1)
         val label = when (c) { 0 -> "♔ Белые"; 1 -> "♚ Чёрные"; else -> "♔♚ Оба" }
         main.post { colorButton?.text = label }
+        showRatings(pop = false)
     }
 
     /** Forces the current screen to be recognised again (after the user corrected orientation / side). */
@@ -502,6 +634,8 @@ class OverlayService : Service() {
         p.background = GradientDrawable().apply { setColor(0xE61B1F1D.toInt()); cornerRadius = dp(12f).toFloat(); setStroke(dp(1f), 0x55FFFFFF) }
         header = TextView(this).apply { setTextColor(Color.WHITE); textSize = 13f; setTypeface(typeface, Typeface.BOLD); text = "♞ ChessLens" }
         p.addView(header, WRAP_CONTENT, WRAP_CONTENT)
+        ratingView = TextView(this).apply { setTextColor(0xFFDDE3E0.toInt()); textSize = 13f; maxWidth = dp(260f); visibility = View.GONE; setPadding(0, dp(2f), 0, dp(2f)) }
+        p.addView(ratingView, WRAP_CONTENT, WRAP_CONTENT)
         repeat(3) {
             val tv = TextView(this).apply { setTextColor(0xFFB8C0BC.toInt()); textSize = 14f; maxLines = 1; visibility = View.GONE }
             lineViews.add(tv)
@@ -532,7 +666,7 @@ class OverlayService : Service() {
         buttons.gravity = Gravity.CENTER_VERTICAL
         buttons.addView(colorButton, WRAP_CONTENT, WRAP_CONTENT)
         button("◐") { work.post { tracker.toggleSide(); reanalyze() } }
-        button("➤") { work.post { arrowsEnabled = !arrowsEnabled; if (!arrowsEnabled) hideArrows() } }
+        button("➤") { work.post { arrowsEnabled = !arrowsEnabled; refreshOverlay() } }
         button("📷") { work.post { saveDebugShot() } }
         button("✕") { stopSelf() }
         p.addView(buttons, WRAP_CONTENT, WRAP_CONTENT)
@@ -630,9 +764,10 @@ class OverlayService : Service() {
     }
 
     private fun showLines(pos: Position, res: EngineResult) {
-        val side = if (pos.whiteToMove) "Ход белых" else "Ход чёрных"
+        val hints = hintsFor(pos)
+        val side = if (!hints) "Ход соперника" else if (pos.whiteToMove) "Ход белых" else "Ход чёрных"
         val head = "$side · ${evalText(res.lines[0], pos.whiteToMove)} · гл. ${res.lines[0].depth}"
-        val rows = res.lines.take(3).mapIndexed { i, l ->
+        val rows = (if (hints) res.lines.take(3) else emptyList()).mapIndexed { i, l ->
             val sb = SpannableStringBuilder()
             val first = "${i + 1}. ${Chess.san(pos.board, l.pv.first())}"
             sb.append(first)
@@ -645,9 +780,49 @@ class OverlayService : Service() {
         main.post {
             if (panel == null) return@post
             header.text = head
-            status.visibility = if (res.done) View.GONE else View.VISIBLE
+            status.visibility = if (res.done || !hints) View.GONE else View.VISIBLE
             for ((i, tv) in lineViews.withIndex()) {
                 if (i < rows.size) { tv.text = rows[i]; tv.visibility = View.VISIBLE } else tv.visibility = View.GONE
+            }
+        }
+    }
+
+    /** Panel lines with the ratings of the last move of each side, newest first; [pop] animates a new one in. */
+    private fun showRatings(pop: Boolean) {
+        val list = if (prefs.getBoolean("rateMoves", true)) rated.filterNotNull().sortedByDescending { it.seq } else emptyList()
+        val text = SpannableStringBuilder()
+        for ((i, m) in list.withIndex()) {
+            if (i > 0) text.append('\n')
+            val cls = m.r.cls
+            val who = when {
+                myColor == 2 -> if (m.p.white) "белые" else "чёрные"
+                (myColor == 0) == m.p.white -> "вы"
+                else -> "соперник"
+            }
+            val s0 = text.length
+            text.append(" ").append(cls.symbol).append(" ")
+            text.setSpan(BackgroundColorSpan(cls.color), s0, text.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            text.setSpan(ForegroundColorSpan(Color.WHITE), s0, text.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            text.setSpan(StyleSpan(Typeface.BOLD), s0, text.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            text.append(" ")
+            val s1 = text.length
+            text.append(cls.title)
+            text.setSpan(ForegroundColorSpan(cls.color), s1, text.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            text.setSpan(StyleSpan(Typeface.BOLD), s1, text.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            text.append(" · ").append(who).append(": ").append(m.p.san)
+            if (cls.ordinal >= MoveClass.INACCURACY.ordinal) text.append(" (лучше ").append(m.bestSan).append(")")
+        }
+        main.post {
+            if (panel == null) return@post
+            if (text.isEmpty()) { ratingView.visibility = View.GONE; return@post }
+            ratingView.text = text
+            ratingView.visibility = View.VISIBLE
+            if (pop) {
+                ratingView.animate().cancel()
+                ratingView.pivotX = 0f
+                ratingView.pivotY = 0f
+                ratingView.scaleX = 0.6f; ratingView.scaleY = 0.6f; ratingView.alpha = 0.2f
+                ratingView.animate().scaleX(1f).scaleY(1f).alpha(1f).setDuration(380).setInterpolator(OvershootInterpolator(2.5f)).start()
             }
         }
     }

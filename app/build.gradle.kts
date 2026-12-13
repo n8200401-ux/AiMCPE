@@ -10,8 +10,8 @@ android {
         applicationId = "com.chesslens"
         minSdk = 26
         targetSdk = 34
-        versionCode = 4
-        versionName = "1.3"
+        versionCode = 5
+        versionName = "1.4"
     }
     signingConfigs {
         // Self-signed key kept in the repo so that every build can update a previously installed one.
